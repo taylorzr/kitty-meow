@@ -154,7 +154,120 @@ func runProjects(refresh bool, mode string, flags ...string) ([]string, error) {
 		}
 	}
 
+	// The default view combines open tabs and local projects; list each
+	// project once, ordered by most recently switched-to first.
+	if mode != "close" && sameSourceSet(flags, defaultSourceFlags()) {
+		items = dedupeOpenProjects(items)
+		sortByLastViewed(items)
+	}
+
 	return items, nil
+}
+
+func sameSourceSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := make(map[string]bool, len(a))
+	for _, s := range a {
+		set[s] = true
+	}
+	for _, s := range b {
+		if !set[s] {
+			return false
+		}
+	}
+	return true
+}
+
+// dedupeOpenProjects drops local-directory entries for projects that are
+// already present as open tabs, so the default view lists each project once.
+func dedupeOpenProjects(items []string) []string {
+	openNames := make(map[string]bool)
+	for _, item := range items {
+		if name, kind := itemProject(item); kind == "open" {
+			openNames[name] = true
+		}
+	}
+	if len(openNames) == 0 {
+		return items
+	}
+	out := items[:0]
+	for _, item := range items {
+		if name, kind := itemProject(item); kind == "local" && openNames[name] {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// itemProject extracts the project name from an open-tab or local-dir item.
+// kind is "local" for directory paths and "open" for tab names; other sources
+// (remote, set, history) return empty kind.
+func itemProject(item string) (name, kind string) {
+	raw := ansiRe.ReplaceAllString(item, "")
+	parts := strings.Split(raw, "\t")
+	start := 0
+	if len(parts) > 0 && (parts[0] == "open" || parts[0] == "close") {
+		start = 1
+	}
+	// Open/local items have exactly two content columns (alias, identifier);
+	// remote/set/history add a third column.
+	if len(parts) != start+2 {
+		return "", ""
+	}
+	identifier := strings.TrimSpace(parts[start+1])
+	if identifier == "" {
+		return "", ""
+	}
+	if path := expandHome(identifier); strings.HasPrefix(path, "/") {
+		return filepath.Base(path), "local"
+	}
+	return nameFor(identifier), "open"
+}
+
+// sortByLastViewed orders items by their last-switched-to time from history,
+// most recent first. Items with no history keep their existing order at the end.
+func sortByLastViewed(items []string) {
+	lastViews := readLastViews()
+	if len(lastViews) == 0 {
+		return
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		ti, oki := lastViewedFor(items[i], lastViews)
+		tj, okj := lastViewedFor(items[j], lastViews)
+		if oki != okj {
+			return oki
+		}
+		if !oki {
+			return false
+		}
+		return ti.After(tj)
+	})
+}
+
+func lastViewedFor(item string, lastViews map[string]time.Time) (time.Time, bool) {
+	raw := ansiRe.ReplaceAllString(item, "")
+	parts := strings.Split(raw, "\t")
+	// Prefixed items have a leading mode column, so the identifier is the
+	// third column (mode, aliasCol, identifier); otherwise it's the second.
+	idx := 1
+	if len(parts) > 0 && (parts[0] == "open" || parts[0] == "close") {
+		idx = 2
+	}
+	if idx >= len(parts) {
+		return time.Time{}, false
+	}
+	identifier := strings.TrimSpace(parts[idx])
+	var name string
+	if path := expandHome(identifier); strings.HasPrefix(path, "/") {
+		name = filepath.Base(path)
+	} else {
+		name = nameFor(identifier)
+	}
+	t, ok := lastViews[name]
+	return t, ok
 }
 
 type setConfig struct {
